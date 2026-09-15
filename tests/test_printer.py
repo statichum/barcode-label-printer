@@ -1,5 +1,6 @@
+import json
 import socket
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import MagicMock, call, mock_open, patch
 
 import pytest
 
@@ -8,6 +9,7 @@ from app.printer import (
     PrinterUnavailable,
     normalize_mac,
     parse_arp_scan,
+    parse_neighbor_table,
 )
 from tests.helpers import settings
 
@@ -15,6 +17,11 @@ from tests.helpers import settings
 ARP_OUTPUT = """
 10.10.1.16\t00:19:98:84:26:f9\tSato
 10.10.1.26\t60:95:32:06:e0:cf\tUnknown
+"""
+
+NEIGHBOR_OUTPUT = """IP address       HW type     Flags       HW address            Mask     Device
+10.10.1.16      0x1         0x2         62:f9:de:69:d5:a9     *        enp5s0
+10.10.1.44      0x1         0x2         00:19:98:84:26:f9     *        enp5s0
 """
 
 
@@ -30,6 +37,63 @@ def test_mac_normalization_and_validation():
     assert normalize_mac("00-19-98-84-26-F9") == "00:19:98:84:26:f9"
     with pytest.raises(ValueError):
         normalize_mac("not-a-mac")
+
+
+def test_parse_neighbor_table_resolves_mac_in_configured_interface():
+    assert (
+        parse_neighbor_table(
+            NEIGHBOR_OUTPUT, "00:19:98:84:26:F9", interface="enp5s0"
+        )
+        == "10.10.1.44"
+    )
+
+
+def test_resolve_rejects_reassigned_cached_ip_and_updates_cache(tmp_path):
+    discovery = PrinterDiscovery(settings(tmp_path))
+    discovery._write_cache("10.10.1.16")
+    scan = MagicMock(
+        returncode=0,
+        stdout="10.10.1.44\t00:19:98:84:26:f9\tSato\n",
+        stderr="",
+    )
+
+    with (
+        patch.object(discovery, "_reachable", return_value=True),
+        patch.object(discovery, "_neighbor_ip", return_value=None),
+        patch("app.printer.subprocess.run", return_value=scan),
+    ):
+        resolved = discovery.resolve()
+
+    assert resolved == "10.10.1.44"
+    assert json.loads(discovery._cache_path.read_text())["ip"] == "10.10.1.44"
+
+
+def test_resolve_uses_neighbor_probe_when_arp_scan_misses_printer(tmp_path):
+    discovery = PrinterDiscovery(settings(tmp_path))
+    scan = MagicMock(returncode=0, stdout="", stderr="")
+
+    with (
+        patch.object(discovery, "_probe_local_subnet", return_value="10.10.1.44"),
+        patch.object(discovery, "_reachable", return_value=True),
+        patch("app.printer.subprocess.run", return_value=scan),
+    ):
+        resolved = discovery.resolve(force_scan=True)
+
+    assert resolved == "10.10.1.44"
+    assert json.loads(discovery._cache_path.read_text())["ip"] == "10.10.1.44"
+
+
+def test_local_subnet_is_read_from_the_configured_linux_interface(tmp_path):
+    discovery = PrinterDiscovery(settings(tmp_path))
+    routes = """Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT
+enp5s0 00010A0A 00000000 0001 0 0 100 00FFFFFF 0 0 0
+enp5s0 00000000 01010A0A 0003 0 0 100 00000000 0 0 0
+"""
+
+    with patch("builtins.open", mock_open(read_data=routes)):
+        network = discovery._interface_network()
+
+    assert str(network) == "10.10.1.0/24"
 
 
 def test_send_waits_before_reopening_cg4_port(tmp_path):

@@ -38,7 +38,7 @@ MYOB supplies the PO item codes and ordered quantities. Descriptions are read fr
 - `BARCODE_ASSIGNMENT_ENABLED=false` is the default. Barcode previews work, but MYOB writes remain blocked until the setting is explicitly enabled.
 - The unprotected **Enter barcodes** tab can write only when `BARCODE_ASSIGNMENT_ENABLED=true`. As requested it has no PIN prompt, so access to the web app must remain restricted to trusted warehouse staff.
 - The SATO is identified by `PRINTER_MAC`, not its DHCP address.
-- The last working address is cached under `data/` and checked before another LAN scan.
+- The last working address is cached under `data/`, but is accepted only while it remains reachable and still belongs to the configured MAC. If `arp-scan` misses a DHCP address change, the app probes the local subnet to rebuild Linux's neighbour table and resolves the printer by MAC before giving up.
 - A print retries discovery and connection up to three times only while zero payload bytes have been accepted. Once transmission starts, the job is never automatically repeated because raw port 9100 cannot retract already accepted labels.
 - `PRINTER_CONNECT_TIMEOUT_SECONDS` keeps wake/discovery failures quick. `PRINTER_SEND_TIMEOUT_SECONDS` defaults to 180 seconds so a large batch can feed into the CG4's receive buffer while it is printing.
 - A non-dismissible progress dialog freezes the label UI during transmission, explains that large batches can take several minutes, and warns if the page is closed or reloaded mid-job.

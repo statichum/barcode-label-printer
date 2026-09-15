@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import json
+import ipaddress
 import logging
 import re
 import socket
 import subprocess
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 from .config import Settings
@@ -54,6 +56,28 @@ def parse_arp_scan(output: str, target_mac: str) -> str | None:
     return None
 
 
+def parse_neighbor_table(
+    output: str, target_mac: str, interface: str | None = None
+) -> str | None:
+    target = normalize_mac(target_mac)
+    for line in output.splitlines()[1:]:
+        fields = line.split()
+        if len(fields) < 6:
+            continue
+        ip, _, flags, mac, _, device = fields[:6]
+        if interface and device != interface:
+            continue
+        if flags != "0x2":
+            continue
+        try:
+            normalized = normalize_mac(mac)
+        except ValueError:
+            continue
+        if normalized == target:
+            return ip
+    return None
+
+
 @dataclass
 class PrinterDiscovery:
     settings: Settings
@@ -80,6 +104,87 @@ class PrinterDiscovery:
             return None
         return payload.get("ip") if payload.get("mac") == normalize_mac(self.settings.printer_mac) else None
 
+    def _neighbor_table(self) -> str:
+        try:
+            with open("/proc/net/arp", encoding="utf-8") as table:
+                return table.read()
+        except OSError:
+            return ""
+
+    def _neighbor_ip(self) -> str | None:
+        return parse_neighbor_table(
+            self._neighbor_table(),
+            self.settings.printer_mac,
+            self.settings.arp_interface,
+        )
+
+    def _cached_ip_still_belongs_to_printer(self, ip: str) -> bool:
+        if not self._reachable(ip):
+            return False
+        current = self._neighbor_ip()
+        if current == ip:
+            return True
+        logger.warning(
+            "Ignoring stale %s cache at %s because that address no longer "
+            "belongs to MAC %s",
+            self.settings.printer_name,
+            ip,
+            normalize_mac(self.settings.printer_mac),
+        )
+        return False
+
+    def _interface_network(self) -> ipaddress.IPv4Network | None:
+        try:
+            with open("/proc/net/route", encoding="utf-8") as routes:
+                lines = routes.readlines()[1:]
+        except OSError:
+            return None
+        networks = []
+        for line in lines:
+            fields = line.split()
+            if len(fields) < 8 or fields[0] != self.settings.arp_interface:
+                continue
+            try:
+                destination = ipaddress.IPv4Address(
+                    int(fields[1], 16).to_bytes(4, "little")
+                )
+                netmask = ipaddress.IPv4Address(
+                    int(fields[7], 16).to_bytes(4, "little")
+                )
+                network = ipaddress.IPv4Network(
+                    f"{destination}/{netmask}", strict=False
+                )
+            except (ValueError, OverflowError):
+                continue
+            if network.prefixlen and network.num_addresses <= 4096:
+                networks.append(network)
+        return max(networks, key=lambda network: network.prefixlen, default=None)
+
+    def _probe_local_subnet(self) -> str | None:
+        known = self._neighbor_ip()
+        if known:
+            return known
+        network = self._interface_network()
+        if network is None:
+            return None
+        hosts = [str(address) for address in network.hosts()]
+        if not hosts:
+            return None
+        timeout = min(0.5, max(0.1, self.settings.printer_connect_timeout_seconds))
+
+        def probe(ip: str) -> None:
+            try:
+                with socket.create_connection(
+                    (ip, self.settings.printer_port), timeout=timeout
+                ):
+                    pass
+            except OSError:
+                pass
+
+        with ThreadPoolExecutor(max_workers=min(64, len(hosts))) as executor:
+            list(executor.map(probe, hosts))
+        return self._neighbor_ip()
+
     def _write_cache(self, ip: str) -> None:
         self.settings.data_dir.mkdir(parents=True, exist_ok=True)
         temporary = self._cache_path.with_suffix(".tmp")
@@ -100,7 +205,7 @@ class PrinterDiscovery:
 
             if not force_scan:
                 cached = self._cached_ip()
-                if cached and self._reachable(cached):
+                if cached and self._cached_ip_still_belongs_to_printer(cached):
                     return cached
 
             try:
@@ -126,6 +231,14 @@ class PrinterDiscovery:
                     f"Printer network discovery failed ({result.returncode}): {detail}"
                 )
             ip = parse_arp_scan(result.stdout, self.settings.printer_mac)
+            if not ip:
+                logger.info(
+                    "%s was not returned by arp-scan; probing the local subnet "
+                    "and resolving MAC %s from the neighbour table",
+                    self.settings.printer_name,
+                    normalize_mac(self.settings.printer_mac),
+                )
+                ip = self._probe_local_subnet()
             if not ip:
                 raise PrinterUnavailable(
                     f"{self.settings.printer_name} was not found on {self.settings.arp_interface}"
