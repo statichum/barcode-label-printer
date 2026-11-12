@@ -71,7 +71,7 @@ large_printing = PrintService(
 
 app = FastAPI(
     title="PRV Barcode Printer",
-    version="1.18.1",
+    version="1.18.2",
     docs_url="/api/docs",
     redoc_url=None,
 )
@@ -1175,7 +1175,10 @@ def _commit_barcode_assignments_locked(
         logger.warning("Final barcode catalogue check failed: %s", exc)
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
-    assigned: list[dict] = []
+    write_acknowledged: list[dict] = []
+    write_failures: list[tuple[dict, Exception]] = []
+    verified: dict[str, dict] = {}
+    confirmed_count = 0
     total = len(assignments)
     progress("sending", 0, total, f"0/{total} sent to MYOB")
     try:
@@ -1191,23 +1194,31 @@ def _commit_barcode_assignments_locked(
                 ): assignment
                 for assignment in assignments
             }
-            write_error = None
             for future in as_completed(futures):
                 try:
                     future.result()
                 except Exception as exc:
-                    write_error = write_error or exc
+                    assignment = futures[future]
+                    write_failures.append((assignment, exc))
+                    logger.warning(
+                        "MYOB barcode write for %s returned %s: %s; "
+                        "the item will be read back before the batch is failed",
+                        assignment["item_code"],
+                        type(exc).__name__,
+                        exc,
+                    )
                 else:
-                    assigned.append(futures[future])
+                    write_acknowledged.append(futures[future])
                     progress(
                         "sending",
-                        len(assigned),
+                        len(write_acknowledged),
                         total,
-                        f"{len(assigned)}/{total} sent to MYOB",
+                        f"{len(write_acknowledged)}/{total} sent to MYOB",
                     )
-            if write_error:
-                raise write_error
-        verified = {}
+
+        # A write timeout is ambiguous: MYOB can commit the StockItem PUT but
+        # take too long to return its response. Always read every target back
+        # before deciding whether the batch succeeded or failed.
         checked = 0
         progress("checking", 0, total, f"Checking 0/{total} in MYOB")
         chunks = _barcode_chunks([item["item_code"] for item in assignments])
@@ -1234,23 +1245,38 @@ def _commit_barcode_assignments_locked(
                 verified.get(item["item_code"].upper()), item["barcode"]
             )
         ]
+        confirmed_count = total - len(failed_verification)
+        update_stored_assignment_catalog(verified)
         if failed_verification:
             raise MyobError(
-                f"MYOB did not return the assigned barcode for: {', '.join(failed_verification)}"
+                f"MYOB confirmed {confirmed_count}/{total} barcode assignments. "
+                f"Not confirmed: {', '.join(failed_verification)}"
+            )
+        if write_failures:
+            logger.warning(
+                "MYOB read-back confirmed all %s barcode assignment(s) after "
+                "%s write request(s) returned an error",
+                total,
+                len(write_failures),
             )
     except MyobError as exc:
-        logger.exception("Barcode assignment failed after %s successful writes", len(assigned))
+        logger.exception(
+            "Barcode assignment failed after %s acknowledged writes; "
+            "MYOB read-back confirmed %s of %s",
+            len(write_acknowledged),
+            confirmed_count,
+            total,
+        )
         suffix = (
-            f" {len(assigned)} item(s) were already updated; refresh before retrying."
-            if assigned
+            " MYOB may already contain changes; refresh from MYOB before retrying."
+            if confirmed_count or write_acknowledged or write_failures
             else ""
         )
         raise HTTPException(status_code=502, detail=f"{exc}.{suffix}".strip()) from exc
 
-    update_stored_assignment_catalog(verified)
     renew_barcode_admin_session(admin_token)
     progress("complete", total, total, f"{total}/{total} confirmed in MYOB")
-    logger.info("Assigned MYOB barcodes to %s item(s)", len(assigned))
+    logger.info("Assigned MYOB barcodes to %s item(s)", total)
     return {"assigned": assignments, "count": len(assignments)}
 
 

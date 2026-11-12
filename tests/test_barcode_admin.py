@@ -2,6 +2,9 @@ import threading
 import time
 from unittest.mock import MagicMock
 
+import httpx
+import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from app import main
@@ -196,6 +199,145 @@ def test_internal_assignment_background_job_reports_progress(tmp_path, monkeypat
     assert job["status"] == "complete"
     assert job["result"]["assigned"] == [assignment]
     assert "admin_token" not in job
+
+
+def test_assignment_timeout_is_success_when_myob_readback_confirms_it(
+    tmp_path, monkeypatch
+):
+    configured = settings(tmp_path, barcode_assignment_enabled=True)
+    first_barcode = ean13_internal_barcode(101)
+    second_barcode = ean13_internal_barcode(102)
+    assignments = [
+        {
+            "item_code": "FIRST",
+            "description": "Description for FIRST",
+            "barcode": first_barcode,
+            "action": "create",
+            "previous_barcode": None,
+            "cross_reference_id": None,
+        },
+        {
+            "item_code": "SECOND",
+            "description": "Description for SECOND",
+            "barcode": second_barcode,
+            "action": "create",
+            "previous_barcode": None,
+            "cross_reference_id": None,
+        },
+    ]
+    current = {
+        "FIRST": stock_item("FIRST"),
+        "SECOND": stock_item("SECOND"),
+    }
+    verified = {
+        "FIRST": stock_item(
+            "FIRST",
+            barcode=first_barcode,
+            barcode_reference_id="first-xref",
+            barcode_reference_value=first_barcode,
+        ),
+        "SECOND": stock_item(
+            "SECOND",
+            barcode=second_barcode,
+            barcode_reference_id="second-xref",
+            barcode_reference_value=second_barcode,
+        ),
+    }
+    myob = MagicMock()
+    myob.get_assignment_stock_items.side_effect = [current, verified]
+
+    def assign_barcode(item_code, *_args):
+        if item_code == "SECOND":
+            raise httpx.ReadTimeout(
+                "MYOB committed too slowly",
+                request=httpx.Request("PUT", "https://example.test/StockItem"),
+            )
+
+    myob.assign_barcode.side_effect = assign_barcode
+    update_catalog = MagicMock()
+    monkeypatch.setattr(main, "settings", configured)
+    monkeypatch.setattr(main, "myob", myob)
+    monkeypatch.setattr(
+        main, "load_assignment_catalog", lambda: (list(current.values()), 1.0)
+    )
+    monkeypatch.setattr(main, "update_stored_assignment_catalog", update_catalog)
+    token = "ambiguous-write-token"
+    main.barcode_admin_sessions[token] = time.monotonic() + 60
+
+    result = main._commit_barcode_assignments_locked(
+        assignments, token, lambda *_args: None
+    )
+
+    assert result == {"assigned": assignments, "count": 2}
+    update_catalog.assert_called_once_with(verified)
+
+
+def test_assignment_timeout_reports_only_items_not_confirmed_by_myob(
+    tmp_path, monkeypatch
+):
+    configured = settings(tmp_path, barcode_assignment_enabled=True)
+    first_barcode = ean13_internal_barcode(103)
+    second_barcode = ean13_internal_barcode(104)
+    assignments = [
+        {
+            "item_code": "FIRST",
+            "description": "Description for FIRST",
+            "barcode": first_barcode,
+            "action": "create",
+            "previous_barcode": None,
+            "cross_reference_id": None,
+        },
+        {
+            "item_code": "SECOND",
+            "description": "Description for SECOND",
+            "barcode": second_barcode,
+            "action": "create",
+            "previous_barcode": None,
+            "cross_reference_id": None,
+        },
+    ]
+    current = {
+        "FIRST": stock_item("FIRST"),
+        "SECOND": stock_item("SECOND"),
+    }
+    verified = {
+        "FIRST": stock_item(
+            "FIRST",
+            barcode=first_barcode,
+            barcode_reference_id="first-xref",
+            barcode_reference_value=first_barcode,
+        ),
+        "SECOND": stock_item("SECOND"),
+    }
+    myob = MagicMock()
+    myob.get_assignment_stock_items.side_effect = [current, verified]
+
+    def assign_barcode(item_code, *_args):
+        if item_code == "SECOND":
+            raise httpx.ReadTimeout(
+                "MYOB committed too slowly",
+                request=httpx.Request("PUT", "https://example.test/StockItem"),
+            )
+
+    myob.assign_barcode.side_effect = assign_barcode
+    update_catalog = MagicMock()
+    monkeypatch.setattr(main, "settings", configured)
+    monkeypatch.setattr(main, "myob", myob)
+    monkeypatch.setattr(
+        main, "load_assignment_catalog", lambda: (list(current.values()), 1.0)
+    )
+    monkeypatch.setattr(main, "update_stored_assignment_catalog", update_catalog)
+
+    with pytest.raises(HTTPException) as caught:
+        main._commit_barcode_assignments_locked(
+            assignments, "ambiguous-write-token", lambda *_args: None
+        )
+
+    assert caught.value.status_code == 502
+    assert "confirmed 1/2" in str(caught.value.detail)
+    assert "Not confirmed: SECOND" in str(caught.value.detail)
+    assert "may already contain changes" in str(caught.value.detail)
+    update_catalog.assert_called_once_with(verified)
 
 
 def test_stock_labels_require_a_fresh_cache_and_refresh_only_on_request(
