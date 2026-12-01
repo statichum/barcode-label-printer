@@ -27,7 +27,7 @@
         document.documentElement.dataset.theme = "light";
       }
     </script>
-    <link rel="stylesheet" href="/static/styles.css?v=40" />
+    <link rel="stylesheet" href="/static/styles.css?v=41" />
   </head>
   <body>
     <header class="topbar">
@@ -72,6 +72,9 @@
           </button>
           <button class="mode-tab" role="tab" aria-selected="false" aria-controls="check-panel" id="check-tab" data-mode="check">
             <span class="tab-number">05</span> Check Barcode
+          </button>
+          <button class="mode-tab" role="tab" aria-selected="false" aria-controls="entry-panel" id="outer-tab" data-mode="outer">
+            Enter Outer Pack Barcodes
           </button>
         </div>
 
@@ -123,7 +126,7 @@
             <label for="barcode-entry-search">Search item code or description
               <input id="barcode-entry-search" type="search" autocomplete="off" placeholder="Start typing to filter…" />
             </label>
-            <label class="missing-toggle"><input id="barcode-entry-missing-only" type="checkbox" checked /> Only items without a barcode</label>
+            <label class="missing-toggle"><input id="barcode-entry-missing-only" type="checkbox" checked /> <span id="barcode-entry-missing-copy">Only items without a barcode</span></label>
             <label id="barcode-entry-in-stock-label" class="missing-toggle unavailable" title="Refresh available stock to use this filter"><input id="barcode-entry-in-stock-only" type="checkbox" disabled /> In-stock items only</label>
             <button id="refresh-barcode-entry-items" class="secondary-button" type="button">↻ Refresh from MYOB</button>
           </div>
@@ -138,13 +141,13 @@
             <span class="loading-spinner" aria-hidden="true"></span>
             <span><b id="barcode-entry-loading-title">Loading stock items from MYOB…</b><small id="barcode-entry-loading-detail">MYOB returns the catalogue in pages. This can take a few minutes.</small></span>
           </div>
-          <div class="assign-table-head barcode-entry-table-head" aria-hidden="true"><span>Enter</span><span>Item</span><span>Current barcode</span><span>Available</span></div>
+          <div class="assign-table-head barcode-entry-table-head" aria-hidden="true"><span>Enter</span><span>Item</span><span id="barcode-entry-column">Current barcode</span><span>Available</span></div>
           <div id="barcode-entry-item-list" class="assign-item-list"></div>
           <div id="barcode-entry-queue" class="barcode-entry-queue" hidden></div>
           <div class="assign-bar">
             <div>
               <b id="barcode-entry-count">0 barcodes ready</b>
-              <small>Tap an item, scan its product barcode, then send the completed batch to MYOB.</small>
+              <small id="barcode-entry-help">Tap an item, scan its product barcode, then send the completed batch to MYOB.</small>
             </div>
             <button id="send-entered-barcodes" class="print-button" type="button" disabled>Send to MYOB</button>
           </div>
@@ -321,11 +324,14 @@
     <dialog id="barcode-entry-dialog" class="dialog">
       <form id="barcode-entry-form" class="dialog-card">
         <button id="barcode-entry-close" class="dialog-close" type="button" aria-label="Close">×</button>
-        <p class="eyebrow">ENTER PRODUCT BARCODE</p>
+        <p id="barcode-entry-kind" class="eyebrow">ENTER PRODUCT BARCODE</p>
         <h2 id="barcode-entry-item-code">Selected item</h2>
         <p id="barcode-entry-description"></p>
+        <label id="outer-pack-quantity-field" for="outer-pack-quantity" hidden>Units per outer pack
+          <input id="outer-pack-quantity" type="number" min="1" max="9007199254740991" step="1" inputmode="numeric" enterkeyhint="next" disabled />
+        </label>
         <label for="barcode-entry-value">Scan or enter the barcode
-          <input id="barcode-entry-value" type="text" inputmode="numeric" pattern="[0-9A-Za-z._/+%$-]{4,40}" minlength="4" maxlength="40" autocomplete="off" enterkeyhint="done" required />
+          <input id="barcode-entry-value" type="text" inputmode="numeric" pattern="[0-9A-Za-z._\/+%$\-]{4,40}" minlength="4" maxlength="40" autocomplete="off" enterkeyhint="done" required />
         </label>
         <p id="barcode-entry-error" class="write-warning" hidden></p>
         <button class="primary-button" type="submit">Add barcode to batch</button>
@@ -465,6 +471,6 @@
     </dialog>
 
     <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
-    <script src="/static/app.js?v=40" defer></script>
+    <script src="/static/app.js?v=41" defer></script>
   </body>
 </html>

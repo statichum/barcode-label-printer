@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
 import time
 from contextlib import contextmanager
@@ -221,7 +222,70 @@ def stock_item_assignment_view(item: dict) -> dict | None:
         "alternate_ids": alternate_ids,
         "barcode_ids": barcode_ids,
         "supplier_codes": supplier_codes,
+        "global_references": [
+            {
+                "id": reference.get("id"),
+                "barcode": str(_value(reference, "AlternateID", "") or "").strip(),
+                "description": str(_value(reference, "Description", "") or "").strip(),
+            }
+            for reference in (item.get("CrossReferences") or [])
+            if str(_value(reference, "AlternateType", "") or "").strip().casefold() == "global"
+        ],
     }
+
+
+def outer_pack_references(item: dict) -> list[dict]:
+    packs = []
+    for reference in item.get("global_references", []):
+        barcode = reference["barcode"]
+        marker = re.fullmatch(r"BOX:\s*([1-9][0-9]{0,15})", reference["description"], re.I)
+        if marker and barcode and barcode.casefold() != "x":
+            quantity = int(marker[1])
+            if quantity <= 9_007_199_254_740_991:
+                packs.append({**reference, "quantity": quantity})
+    return packs
+
+
+def plan_outer_pack_barcodes(entries: list[dict], current: dict[str, dict], catalogue: list[dict]) -> list[dict]:
+    requested = {entry["barcode"].casefold() for entry in entries}
+    owners: dict[str, list[tuple[str, str]]] = {barcode: [] for barcode in requested}
+    items = {item["item_code"].upper(): item for item in catalogue}
+    items.update(current)
+    for code, item in items.items():
+        for value in _barcode_reference_values(item):
+            if value.casefold() in requested:
+                owners[value.casefold()].append((code, "Barcode"))
+        for reference in item.get("global_references", []):
+            value = reference["barcode"].casefold()
+            if value in requested:
+                owners[value].append((code, "Global"))
+
+    planned = []
+    for entry in entries:
+        code, barcode = entry["item_code"], entry["barcode"]
+        item = current.get(code)
+        if not item or item.get("status") != "Active":
+            raise BarcodeAssignmentConflict(f"Active stock item not found: {code}")
+        key = barcode.casefold()
+        matches = owners[key]
+        if not matches:
+            planned.append({**entry, "action": "create", "reference_id": None})
+            continue
+        existing = [pack for pack in outer_pack_references(item) if pack["barcode"].casefold() == key]
+        if matches == [(code, "Global")] and len(existing) == 1:
+            pack = existing[0]
+            unchanged = pack["quantity"] == entry["quantity"]
+            if unchanged or pack["id"]:
+                planned.append({
+                    **entry,
+                    "barcode": pack["barcode"],
+                    "action": "unchanged" if unchanged else "update",
+                    "reference_id": pack["id"],
+                })
+                continue
+        links = ", ".join(f"{kind} on {owner}" for owner, kind in sorted(set(matches)))
+        raise BarcodeAssignmentConflict(f"{barcode} already has a conflicting MYOB link ({links})")
+    return planned
 
 
 def _barcode_reference_values(item: dict) -> set[str]:
@@ -772,6 +836,30 @@ class MyobClient:
             raise MyobError(
                 f"MYOB could not remove the conflicting barcode from {item_code} "
                 f"with HTTP {response.status_code}{suffix}"
+            ) from exc
+
+    def save_outer_pack_barcode(
+        self, item_code: str, barcode: str, quantity: int, reference_id: str | None = None
+    ) -> None:
+        reference = {
+            "AlternateID": {"value": barcode},
+            "AlternateType": {"value": "Global"},
+            "Description": {"value": f"BOX:{quantity}"},
+        }
+        if reference_id:
+            reference["id"] = reference_id
+        response = self._authenticated_request(
+            "PUT",
+            f"{self.settings.myob_api_root}/StockItem",
+            json={"InventoryID": {"value": item_code}, "CrossReferences": [reference]},
+        )
+        try:
+            response.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            detail = _response_error_detail(response)
+            raise MyobError(
+                f"MYOB rejected outer-pack barcode for {item_code} "
+                f"with HTTP {response.status_code}" + (f": {detail}" if detail else "")
             ) from exc
 
     def _authenticated_request(self, method: str, path: str, **kwargs):

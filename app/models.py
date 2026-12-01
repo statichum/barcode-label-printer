@@ -146,12 +146,8 @@ class BarcodeReassignmentRequest(BarcodeEntryItemRequest):
         return code
 
 
-class BarcodeEntryCommitRequest(BaseModel):
+class BarcodeEntryBatchRequest(BaseModel):
     entries: list[BarcodeEntryItemRequest] = Field(min_length=1, max_length=350)
-    reassignments: list[BarcodeReassignmentRequest] = Field(
-        default_factory=list,
-        max_length=350,
-    )
 
     @field_validator("entries")
     @classmethod
@@ -165,6 +161,13 @@ class BarcodeEntryCommitRequest(BaseModel):
         if len(set(barcodes)) != len(barcodes):
             raise ValueError("Each scanned barcode may appear only once in a batch")
         return values
+
+
+class BarcodeEntryCommitRequest(BarcodeEntryBatchRequest):
+    reassignments: list[BarcodeReassignmentRequest] = Field(
+        default_factory=list,
+        max_length=350,
+    )
 
     @field_validator("reassignments")
     @classmethod
@@ -180,6 +183,14 @@ class BarcodeEntryCommitRequest(BaseModel):
         if any(value.item_code == value.from_item_code for value in values):
             raise ValueError("A barcode cannot be reassigned from and to the same item")
         return values
+
+
+class OuterPackBarcodeItemRequest(BarcodeEntryItemRequest):
+    quantity: int = Field(strict=True, ge=1, le=9_007_199_254_740_991)
+
+
+class OuterPackBarcodeCommitRequest(BarcodeEntryBatchRequest):
+    entries: list[OuterPackBarcodeItemRequest] = Field(min_length=1, max_length=350)
 
 
 class BarcodeCheckRequest(BaseModel):

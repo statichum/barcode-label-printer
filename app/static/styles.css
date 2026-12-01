@@ -135,7 +135,7 @@ html[data-theme="dark"] .theme-toggle .theme-sun { display: block; }
   box-shadow: var(--shadow);
 }
 
-.mode-tabs { display: grid; grid-template-columns: repeat(5, 1fr); border-bottom: 1px solid var(--line); }
+.mode-tabs { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); border-bottom: 1px solid var(--line); }
 .mode-tab {
   position: relative;
   min-height: 68px;
@@ -285,6 +285,7 @@ html[data-theme="dark"] .theme-toggle .theme-sun { display: block; }
 .assign-item-row > div:nth-child(2) > b { display: block; width: 100%; min-width: 0; max-height: 2.7em; overflow: hidden; overflow-wrap: anywhere; font-size: 13px; line-height: 1.35; text-overflow: clip; white-space: normal !important; }
 .assign-item-row code { margin-top: 5px; color: #587069; font: 650 11px ui-monospace, monospace; }
 .assign-current-barcode code { margin: 0; color: var(--ink); }
+.assign-current-barcode .outer-pack-list { white-space: pre-line; overflow-wrap: anywhere; }
 .assign-current-barcode .missing-barcode { color: var(--danger); }
 .assign-item-row.existing { background: #fafaf7; }
 .barcode-entry-row.selectable { cursor: pointer; }
@@ -323,6 +324,7 @@ html[data-theme="dark"] .theme-toggle .theme-sun { display: block; }
 .dialog-card h2 { margin: 0; font: 500 34px Georgia, serif; }
 .dialog-card > p:not(.eyebrow) { color: var(--ink-muted); font-size: 13px; line-height: 1.5; }
 .dialog-card > label { display: block; margin: 22px 0 16px; font-size: 11px; font-weight: 800; }
+.dialog-card > label[hidden] { display: none; }
 .dialog-card > label input { width: 100%; height: 52px; display: block; margin-top: 7px; padding: 0 14px; border: 1px solid #bfc9c2; border-radius: 5px; font-size: 18px; outline: 0; }
 .dialog-card .primary-button, .dialog-card .danger-button { width: 100%; }
 .dialog-close { position: absolute; top: 10px; right: 12px; width: 42px; height: 42px; border: 0; background: transparent; font-size: 27px; cursor: pointer; }
@@ -523,6 +525,9 @@ html[data-theme="dark"] .barcode-check-match dl div { border-color: #40534c; }
   .topbar-actions { gap: 6px; }
   .printer-pill { padding: 8px 11px; }
   .hero h1 { font-size: 36px; }
+  .mode-tabs { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .mode-tab:nth-child(n+4) { border-top: 1px solid var(--line); }
+  .mode-tab:nth-child(4) { border-left: 0; }
   .mode-tab { min-height: 60px; padding: 0 14px; }
   .mode-tab { padding: 0 8px; font-size: 10px; text-align: center; }
   .tab-number { display: none; }

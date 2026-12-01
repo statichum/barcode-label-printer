@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Callable
 
+import httpx
 import psycopg
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import FileResponse
@@ -26,6 +27,7 @@ from .models import (
     BarcodeCheckRequest,
     BarcodeEntryCommitRequest,
     ManualItemLookupRequest,
+    OuterPackBarcodeCommitRequest,
     PrintRequest,
     PurchaseOrderLookupRequest,
     StaffLabelPrintRequest,
@@ -39,7 +41,9 @@ from .myob import (
     _barcode_reference_values,
     merge_catalog_items,
     merge_purchase_order,
+    outer_pack_references,
     plan_entered_barcodes,
+    plan_outer_pack_barcodes,
     refresh_barcode_assignment_targets,
     supplier_reference_values,
     validate_barcode_assignments,
@@ -71,7 +75,7 @@ large_printing = PrintService(
 
 app = FastAPI(
     title="PRV Barcode Printer",
-    version="1.18.2",
+    version="1.19.0",
     docs_url="/api/docs",
     redoc_url=None,
 )
@@ -227,6 +231,10 @@ def _public_barcode_entry_catalog(
                 "item_code": item["item_code"],
                 "description": item["description"],
                 "barcode": item.get("barcode"),
+                "outer_packs": [
+                    {"barcode": pack["barcode"], "quantity": pack["quantity"]}
+                    for pack in outer_pack_references(item)
+                ],
                 "stock_on_hand": quantities.get(item["item_code"].upper()),
                 "barcode_entry_allowed": not duplicate_rows,
                 "warning": (
@@ -340,7 +348,9 @@ def load_barcode_stock_on_hand(
         return quantities, stored_at, True
 
 
-def load_assignment_catalog(refresh: bool = False) -> tuple[list[dict], float]:
+def load_assignment_catalog(
+    refresh: bool = False, *, require_global_references: bool = False
+) -> tuple[list[dict], float]:
     with barcode_admin_lock:
         starting_generation = barcode_catalog_cache["generation"]
 
@@ -353,7 +363,11 @@ def load_assignment_catalog(refresh: bool = False) -> tuple[list[dict], float]:
             refreshed_while_waiting = (
                 barcode_catalog_cache["generation"] != starting_generation
             )
-            if cached_items is not None and (not refresh or refreshed_while_waiting):
+            if (
+                cached_items is not None
+                and (not refresh or refreshed_while_waiting)
+                and (not require_global_references or all("global_references" in item for item in cached_items))
+            ):
                 return cached_items, stored_at
 
         if not refresh:
@@ -361,12 +375,12 @@ def load_assignment_catalog(refresh: bool = False) -> tuple[list[dict], float]:
             if stored is not None:
                 items, stored_at = stored
                 active_items = [item for item in items if item.get("status") == "Active"]
-                if len(active_items) != len(items):
-                    _write_stored_assignment_catalog(active_items, stored_at)
-                items = active_items
-                _set_assignment_catalog(items, stored_at)
-                logger.info("Loaded %s stock items from the stored catalogue", len(items))
-                return items, stored_at
+                if not require_global_references or all("global_references" in item for item in active_items):
+                    if len(active_items) != len(items):
+                        _write_stored_assignment_catalog(active_items, stored_at)
+                    _set_assignment_catalog(active_items, stored_at)
+                    logger.info("Loaded %s stock items from the stored catalogue", len(active_items))
+                    return active_items, stored_at
 
         items = [
             _stored_assignment_item(item)
@@ -472,13 +486,16 @@ def barcode_admin_items(
 
 
 @app.get("/api/barcode-entry/items")
-def barcode_entry_items(refresh: bool = False):
+def barcode_entry_items(refresh: bool = False, outer: bool = False):
     try:
-        items, stored_at = load_assignment_catalog(refresh=refresh)
+        if outer:
+            items, stored_at = load_assignment_catalog(refresh=refresh, require_global_references=True)
+        else:
+            items, stored_at = load_assignment_catalog(refresh=refresh)
         quantities, stock_stored_at, stock_cache_fresh = (
             load_barcode_stock_on_hand()
         )
-    except MyobError as exc:
+    except (MyobError, httpx.RequestError) as exc:
         logger.warning("MYOB barcode entry catalogue lookup failed: %s", exc)
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     return {
@@ -960,12 +977,79 @@ def commit_entered_barcodes(request: BarcodeEntryCommitRequest):
     return _commit_entered_barcodes(request)
 
 
+def _commit_outer_pack_barcodes(request: OuterPackBarcodeCommitRequest, progress) -> dict:
+    entries = [entry.model_dump() for entry in request.entries]
+    codes = [entry["item_code"] for entry in entries]
+    total = len(entries)
+    with barcode_write_lock:
+        progress("preparing", 0, total, f"Checking {total} outer-pack barcode(s)…")
+        try:
+            catalogue, _ = load_assignment_catalog(require_global_references=True)
+            current = myob.get_assignment_stock_items(codes)
+            planned = plan_outer_pack_barcodes(entries, current, catalogue)
+        except BarcodeAssignmentConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (MyobError, httpx.RequestError) as exc:
+            logger.warning("Outer-pack barcode preflight failed: %s", exc)
+            raise HTTPException(status_code=502, detail="Could not check items in MYOB before saving.") from exc
+
+        sent = sum(entry["action"] == "unchanged" for entry in planned)
+        progress("sending", sent, total, f"{sent}/{total} sent to MYOB")
+        with ThreadPoolExecutor(max_workers=_barcode_write_workers(total)) as executor:
+            writes = {
+                executor.submit(
+                    myob.save_outer_pack_barcode,
+                    entry["item_code"], entry["barcode"], entry["quantity"], entry["reference_id"],
+                ): entry["item_code"]
+                for entry in planned if entry["action"] != "unchanged"
+            }
+            for future in as_completed(writes):
+                try:
+                    future.result()
+                except (MyobError, httpx.RequestError) as exc:
+                    logger.warning("Outer-pack write for %s will be checked after error: %s", writes[future], exc)
+                else:
+                    sent += 1
+                    progress("sending", sent, total, f"{sent}/{total} sent to MYOB")
+
+        checked = 0
+        verified = {}
+        progress("checking", checked, total, f"Checking {checked}/{total} in MYOB")
+        for chunk in _barcode_chunks(codes):
+            try:
+                verified.update(myob.get_assignment_stock_items(chunk))
+            except (MyobError, httpx.RequestError) as exc:
+                logger.warning("Could not verify outer-pack barcodes for %s: %s", ", ".join(chunk), exc)
+            checked += len(chunk)
+            progress("checking", checked, total, f"Checking {checked}/{total} in MYOB")
+        if verified:
+            update_stored_assignment_catalog(verified)
+
+        entered = []
+        unconfirmed = []
+        for entry in planned:
+            packs = outer_pack_references(verified.get(entry["item_code"], {}))
+            matches = [pack for pack in packs if pack["barcode"].casefold() == entry["barcode"].casefold()]
+            if len(matches) == 1 and matches[0]["quantity"] == entry["quantity"]:
+                entered.append({
+                    "item_code": entry["item_code"],
+                    "outer_packs": [
+                        {"barcode": pack["barcode"], "quantity": pack["quantity"]} for pack in packs
+                    ],
+                })
+            else:
+                unconfirmed.append(entry["item_code"])
+        return {"entered": entered, "unconfirmed": unconfirmed, "count": len(entered)}
+
+
 def _set_barcode_entry_job(job_id: str, **changes) -> None:
     with barcode_entry_jobs_lock:
         barcode_entry_jobs[job_id].update(changes, updated_at=time.time())
 
 
-def _run_barcode_entry_job(job_id: str, request: BarcodeEntryCommitRequest) -> None:
+def _run_barcode_entry_job(
+    job_id: str, request: BarcodeEntryCommitRequest | OuterPackBarcodeCommitRequest
+) -> None:
     def report(phase: str, completed: int, total: int, message: str) -> None:
         _set_barcode_entry_job(
             job_id,
@@ -977,7 +1061,10 @@ def _run_barcode_entry_job(job_id: str, request: BarcodeEntryCommitRequest) -> N
         )
 
     try:
-        result = _commit_entered_barcodes(request, report)
+        if isinstance(request, OuterPackBarcodeCommitRequest):
+            result = _commit_outer_pack_barcodes(request, report)
+        else:
+            result = _commit_entered_barcodes(request, report)
     except HTTPException as exc:
         detail = exc.detail
         message = detail.get("message", "MYOB update failed") if isinstance(detail, dict) else str(detail)
@@ -1005,13 +1092,22 @@ def _run_barcode_entry_job(job_id: str, request: BarcodeEntryCommitRequest) -> N
             status="complete",
             phase="complete",
             completed=len(request.entries),
-            message=f"{len(request.entries)}/{len(request.entries)} confirmed in MYOB",
+            message=f"{result['count']}/{len(request.entries)} confirmed in MYOB",
             result=result,
         )
 
 
 @app.post("/api/barcode-entry/jobs", status_code=202)
 def start_barcode_entry_job(request: BarcodeEntryCommitRequest):
+    return _start_barcode_entry_job(request)
+
+
+@app.post("/api/outer-pack-barcode-entry/jobs", status_code=202)
+def start_outer_pack_barcode_entry_job(request: OuterPackBarcodeCommitRequest):
+    return _start_barcode_entry_job(request)
+
+
+def _start_barcode_entry_job(request: BarcodeEntryCommitRequest | OuterPackBarcodeCommitRequest):
     if not settings.barcode_assignment_enabled:
         raise HTTPException(
             status_code=503,

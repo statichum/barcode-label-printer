@@ -65,7 +65,7 @@ def test_web_app_manifest_and_icons_are_served():
 
     service_worker = client.get("/service-worker.js")
     assert service_worker.status_code == 200
-    assert "prv-label-station-v40" in service_worker.text
+    assert "prv-label-station-v41" in service_worker.text
 
 
 def test_label_ui_defaults_to_natural_sort_and_clears_a_successful_batch():
@@ -114,8 +114,11 @@ def test_barcode_entry_ui_uses_unprotected_catalogue_and_batch_commit_endpoints(
     assert 'id="barcode-entry-reassign"' in page
     assert 'id="refresh-and-prepare-stock-labels"' in page
     assert "Available" in page
-    assert 'api(`/api/barcode-entry/items${refresh ? "?refresh=true" : ""}`)' in script
-    assert 'api("/api/barcode-entry/jobs"' in script
+    assert 'api(`/api/barcode-entry/items' in script
+    assert '"/api/barcode-entry/jobs"' in script
+    assert '"/api/outer-pack-barcode-entry/jobs"' in script
+    assert 'id="outer-tab"' in page
+    assert 'id="outer-pack-quantity"' in page
     assert 'api(`/api/barcode-entry/jobs/${encodeURIComponent(jobId)}`)' in script
     assert 'id="barcode-entry-send-progress"' in page
     assert 'api("/api/barcode-admin/assignments/jobs"' in script
