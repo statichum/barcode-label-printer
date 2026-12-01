@@ -1313,7 +1313,7 @@ function wait(milliseconds) {
   return new Promise((resolve) => window.setTimeout(resolve, milliseconds));
 }
 
-async function waitForBarcodeEntryJob(jobId, pollInterval = 400) {
+async function waitForBarcodeEntryJob(jobId) {
   let pollingFailures = 0;
   while (true) {
     let job;
@@ -1337,7 +1337,7 @@ async function waitForBarcodeEntryJob(jobId, pollInterval = 400) {
       error.detail = job.detail;
       throw error;
     }
-    await wait(pollInterval);
+    await wait(400);
   }
 }
 
@@ -1411,7 +1411,7 @@ async function sendEnteredBarcodeBatch(reassignments = []) {
       method: "POST",
       body: JSON.stringify(outer ? { entries } : { entries, reassignments }),
     });
-    const result = await waitForBarcodeEntryJob(started.job_id, outer ? 2000 : undefined);
+    const result = await waitForBarcodeEntryJob(started.job_id);
     if (outer) {
       const saved = new Map(result.entered.map((item) => [item.item_code, item.outer_packs]));
       for (const item of state.barcodeEntryItems) {
