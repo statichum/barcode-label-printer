@@ -27,7 +27,7 @@
         document.documentElement.dataset.theme = "light";
       }
     </script>
-    <link rel="stylesheet" href="/static/styles.css?v=41" />
+    <link rel="stylesheet" href="/static/styles.css?v=42" />
   </head>
   <body>
     <header class="topbar">
@@ -327,6 +327,7 @@
         <p id="barcode-entry-kind" class="eyebrow">ENTER PRODUCT BARCODE</p>
         <h2 id="barcode-entry-item-code">Selected item</h2>
         <p id="barcode-entry-description"></p>
+        <p id="outer-pack-replacement-warning" hidden></p>
         <label id="outer-pack-quantity-field" for="outer-pack-quantity" hidden>Units per outer pack
           <input id="outer-pack-quantity" type="number" min="1" max="9007199254740991" step="1" inputmode="numeric" enterkeyhint="next" disabled />
         </label>
@@ -471,6 +472,6 @@
     </dialog>
 
     <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
-    <script src="/static/app.js?v=41" defer></script>
+    <script src="/static/app.js?v=42" defer></script>
   </body>
 </html>

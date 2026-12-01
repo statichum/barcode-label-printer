@@ -39,13 +39,18 @@ def test_outer_pack_job_requires_positive_whole_quantity(quantity):
     assert response.status_code == 422
 
 
-def test_outer_pack_job_writes_global_and_confirms_after_timeout(tmp_path, monkeypatch):
+@pytest.mark.parametrize("existing_pack, delete_applied", [(False, False), (True, True), (True, False)])
+def test_outer_pack_job_writes_global_and_confirms_after_timeout(
+    tmp_path, monkeypatch, existing_pack, delete_applied,
+):
     config = settings(tmp_path, barcode_assignment_enabled=True)
     product = reference("Barcode", "4026495767644")
     vendor = reference("Vendor Part Number", "67644")
     unrelated = reference("Global", "OLD-ALIAS", "Old item code")
-    other_pack = reference("Global", "999999", "BOX:12")
-    item = stock_item("TUS70400130", vendor, product, unrelated, other_pack)
+    other_pack = reference("Global", "999999", "BOX:12", row_id="old-pack")
+    item = stock_item("TUS70400130", vendor, product, unrelated)
+    if existing_pack:
+        item["CrossReferences"].append(other_pack)
     requests = []
 
     def handler(request):
@@ -57,7 +62,14 @@ def test_outer_pack_job_writes_global_and_confirms_after_timeout(tmp_path, monke
             return httpx.Response(200, json=[item])
         payload = json.loads(request.content)
         requests.append(payload)
-        item["CrossReferences"].extend(payload["CrossReferences"])
+        for row in payload["CrossReferences"]:
+            if row.get("delete"):
+                if delete_applied:
+                    item["CrossReferences"] = [
+                        existing for existing in item["CrossReferences"] if existing.get("id") != row["id"]
+                    ]
+            else:
+                item["CrossReferences"].append(row)
         raise httpx.ReadTimeout("MYOB did not acknowledge the write", request=request)
 
     myob = MyobClient(config)
@@ -85,28 +97,52 @@ def test_outer_pack_job_writes_global_and_confirms_after_timeout(tmp_path, monke
                 break
             time.sleep(0.01)
 
+    replacement_rows = [{"id": "old-pack", "delete": True}] if existing_pack else []
+    replacement_rows.append({
+        "AlternateID": {"value": "4026495767651"},
+        "AlternateType": {"value": "Global"},
+        "Description": {"value": "BOX:25"},
+    })
     assert requests == [{
         "InventoryID": {"value": "TUS70400130"},
-        "CrossReferences": [{
-            "AlternateID": {"value": "4026495767651"},
-            "AlternateType": {"value": "Global"},
-            "Description": {"value": "BOX:25"},
-        }],
+        "CrossReferences": replacement_rows,
     }]
     assert job["status"] == "complete"
+    assert item["CrossReferences"][:3] == [vendor, product, unrelated]
+    assert save_catalogue.call_args.args[0]["TUS70400130"]["barcode"] == "4026495767644"
+    if existing_pack and not delete_applied:
+        assert job["result"] == {"count": 0, "unconfirmed": ["TUS70400130"], "entered": []}
+        return
+
     assert job["result"] == {
         "count": 1,
         "unconfirmed": [],
         "entered": [{
             "item_code": "TUS70400130",
-            "outer_packs": [
-                {"barcode": "999999", "quantity": 12},
-                {"barcode": "4026495767651", "quantity": 25},
-            ],
+            "outer_packs": [{"barcode": "4026495767651", "quantity": 25}],
         }],
     }
-    assert item["CrossReferences"][:4] == [vendor, product, unrelated, other_pack]
-    assert save_catalogue.call_args.args[0]["TUS70400130"]["barcode"] == "4026495767644"
+
+
+@pytest.mark.parametrize("barcode", ["012345", "123450"])
+def test_outer_pack_job_refuses_items_with_multiple_existing_box_barcodes(monkeypatch, barcode):
+    item = stock_item_assignment_view(stock_item(
+        "A",
+        reference("Global", "012345", "BOX:25", row_id="first"),
+        reference("Global", "112345", "BOX:12", row_id="second"),
+    ))
+    myob = MagicMock()
+    myob.get_assignment_stock_items.return_value = {"A": item}
+    monkeypatch.setattr(main, "myob", myob)
+    monkeypatch.setattr(main, "load_assignment_catalog", lambda **_kwargs: ([item], 1.0))
+    request = OuterPackBarcodeCommitRequest(
+        entries=[{"item_code": "A", "barcode": barcode, "quantity": 25}]
+    )
+
+    with pytest.raises(main.HTTPException, match="Manage them directly in MYOB") as error:
+        main._commit_outer_pack_barcodes(request, lambda *_args: None)
+    assert error.value.status_code == 409
+    myob.save_outer_pack_barcode.assert_not_called()
 
 
 def test_outer_pack_rejects_conflicting_product_barcode(monkeypatch):
@@ -131,7 +167,7 @@ def test_existing_outer_pack_uses_its_own_row_for_quantity_changes():
         "A",
         reference("Barcode", "123456", row_id="product"),
         reference("Global", "012345", "BOX:25", row_id="outer"),
-        reference("Global", "112345", "BOX:12", row_id="other-outer"),
+        reference("Global", "112345", "Legacy alias", row_id="other-global"),
     ))
     current = {"A": item}
     entry = {"item_code": "A", "barcode": "012345", "quantity": 25}

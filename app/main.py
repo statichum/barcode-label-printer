@@ -75,7 +75,7 @@ large_printing = PrintService(
 
 app = FastAPI(
     title="PRV Barcode Printer",
-    version="1.19.0",
+    version="1.19.1",
     docs_url="/api/docs",
     redoc_url=None,
 )
@@ -1000,6 +1000,7 @@ def _commit_outer_pack_barcodes(request: OuterPackBarcodeCommitRequest, progress
                 executor.submit(
                     myob.save_outer_pack_barcode,
                     entry["item_code"], entry["barcode"], entry["quantity"], entry["reference_id"],
+                    replace_existing=entry["action"] == "replace",
                 ): entry["item_code"]
                 for entry in planned if entry["action"] != "unchanged"
             }
@@ -1029,8 +1030,11 @@ def _commit_outer_pack_barcodes(request: OuterPackBarcodeCommitRequest, progress
         unconfirmed = []
         for entry in planned:
             packs = outer_pack_references(verified.get(entry["item_code"], {}))
-            matches = [pack for pack in packs if pack["barcode"].casefold() == entry["barcode"].casefold()]
-            if len(matches) == 1 and matches[0]["quantity"] == entry["quantity"]:
+            if (
+                len(packs) == 1
+                and packs[0]["barcode"].casefold() == entry["barcode"].casefold()
+                and packs[0]["quantity"] == entry["quantity"]
+            ):
                 entered.append({
                     "item_code": entry["item_code"],
                     "outer_packs": [

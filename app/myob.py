@@ -266,25 +266,35 @@ def plan_outer_pack_barcodes(entries: list[dict], current: dict[str, dict], cata
         item = current.get(code)
         if not item or item.get("status") != "Active":
             raise BarcodeAssignmentConflict(f"Active stock item not found: {code}")
+        packs = outer_pack_references(item)
+        if len(packs) > 1:
+            raise BarcodeAssignmentConflict(
+                f"{code} has multiple outer-pack barcodes. Manage them directly in MYOB."
+            )
+        pack = packs[0] if packs else None
         key = barcode.casefold()
         matches = owners[key]
-        if not matches:
+        same_barcode = bool(pack and pack["barcode"].casefold() == key)
+        if matches and not (same_barcode and matches == [(code, "Global")]):
+            links = ", ".join(f"{kind} on {owner}" for owner, kind in sorted(set(matches)))
+            raise BarcodeAssignmentConflict(f"{barcode} already has a conflicting MYOB link ({links})")
+
+        if pack is None:
             planned.append({**entry, "action": "create", "reference_id": None})
-            continue
-        existing = [pack for pack in outer_pack_references(item) if pack["barcode"].casefold() == key]
-        if matches == [(code, "Global")] and len(existing) == 1:
-            pack = existing[0]
+        elif same_barcode:
             unchanged = pack["quantity"] == entry["quantity"]
-            if unchanged or pack["id"]:
-                planned.append({
-                    **entry,
-                    "barcode": pack["barcode"],
-                    "action": "unchanged" if unchanged else "update",
-                    "reference_id": pack["id"],
-                })
-                continue
-        links = ", ".join(f"{kind} on {owner}" for owner, kind in sorted(set(matches)))
-        raise BarcodeAssignmentConflict(f"{barcode} already has a conflicting MYOB link ({links})")
+            if not unchanged and not pack["id"]:
+                raise BarcodeAssignmentConflict(f"MYOB did not return the outer-pack row ID for {code}.")
+            planned.append({
+                **entry,
+                "barcode": pack["barcode"],
+                "action": "unchanged" if unchanged else "update",
+                "reference_id": pack["id"],
+            })
+        else:
+            if not pack["id"]:
+                raise BarcodeAssignmentConflict(f"MYOB did not return the outer-pack row ID for {code}.")
+            planned.append({**entry, "action": "replace", "reference_id": pack["id"]})
     return planned
 
 
@@ -839,19 +849,26 @@ class MyobClient:
             ) from exc
 
     def save_outer_pack_barcode(
-        self, item_code: str, barcode: str, quantity: int, reference_id: str | None = None
+        self, item_code: str, barcode: str, quantity: int, reference_id: str | None = None,
+        *, replace_existing: bool = False,
     ) -> None:
         reference = {
             "AlternateID": {"value": barcode},
             "AlternateType": {"value": "Global"},
             "Description": {"value": f"BOX:{quantity}"},
         }
-        if reference_id:
+        cross_references = [reference]
+        if replace_existing:
+            if not reference_id:
+                raise MyobError(f"An outer-pack row ID is required to replace the barcode for {item_code}")
+            # Changing the alternate ID changes a MYOB detail key.
+            cross_references.insert(0, {"id": reference_id, "delete": True})
+        elif reference_id:
             reference["id"] = reference_id
         response = self._authenticated_request(
             "PUT",
             f"{self.settings.myob_api_root}/StockItem",
-            json={"InventoryID": {"value": item_code}, "CrossReferences": [reference]},
+            json={"InventoryID": {"value": item_code}, "CrossReferences": cross_references},
         )
         try:
             response.raise_for_status()

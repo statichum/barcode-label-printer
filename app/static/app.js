@@ -402,7 +402,7 @@ function switchMode(mode) {
       ? "Tap an item, enter units per outer pack, then scan the carton barcode and send the batch to MYOB."
       : "Tap an item, scan its product barcode, then send the completed batch to MYOB.";
     if (mode !== previousMode) {
-      elements.barcodeEntryMissingOnly.checked = true;
+      elements.barcodeEntryMissingOnly.checked = !outer;
       state.barcodeEntryVisibleLimit = catalogueRenderBatchSize;
       elements.barcodeEntryItemList.scrollTop = 0;
     }
@@ -976,7 +976,8 @@ function renderBarcodeEntryQueue() {
 
 function selectBarcodeEntryItem(item) {
   const outer = state.mode === "outer";
-  if (!outer && !item.barcode_entry_allowed) return;
+  const packs = item.outer_packs || [];
+  if (outer ? packs.length > 1 : !item.barcode_entry_allowed) return;
   state.barcodeEntrySelected = item;
   const pending = pendingBarcodeEntries().get(item.item_code);
   document.querySelector("#barcode-entry-kind").textContent = outer ? "ENTER OUTER-PACK BARCODE" : "ENTER PRODUCT BARCODE";
@@ -986,6 +987,10 @@ function selectBarcodeEntryItem(item) {
   elements.outerPackQuantity.value = pending?.quantity ?? "";
   elements.barcodeEntryItemCode.textContent = item.item_code;
   elements.barcodeEntryDescription.textContent = item.description;
+  const replacementWarning = document.querySelector("#outer-pack-replacement-warning");
+  replacementWarning.hidden = !outer || packs.length !== 1;
+  replacementWarning.textContent = replacementWarning.hidden ? ""
+    : `Sending this batch will replace outer-pack barcode ${packs[0].barcode} (BOX:${packs[0].quantity}).`;
   elements.barcodeEntryValue.value = pending ? pending.barcode : "";
   elements.barcodeEntryError.hidden = true;
   elements.barcodeEntryError.textContent = "";
@@ -1052,7 +1057,9 @@ function renderBarcodeEntryItems() {
 
   for (const item of visible) {
     const pending = pendingEntries.get(item.item_code);
-    const selectable = outer || item.barcode_entry_allowed;
+    const packs = item.outer_packs || [];
+    const multipleOuterPacks = outer && packs.length > 1;
+    const selectable = outer ? !multipleOuterPacks : item.barcode_entry_allowed;
     const row = document.createElement("article");
     row.className = `assign-item-row barcode-entry-row ${selectable ? "" : "existing"}`;
     row.innerHTML = `
@@ -1061,24 +1068,25 @@ function renderBarcodeEntryItems() {
       <div class="assign-current-barcode"><code></code><small></small></div>
       <div class="entry-stock"><b></b></div>`;
     const action = row.querySelector(".entry-action .secondary-button");
-    action.textContent = pending
+    action.textContent = multipleOuterPacks ? "MYOB" : pending
       ? "Edit"
       : selectable
-      ? !outer && hasUsableBarcode(item) ? "Update" : "Enter"
+      ? outer && packs.length ? "Replace" : !outer && hasUsableBarcode(item) ? "Update" : "Enter"
       : "Unavailable";
     row.querySelector("b").textContent = item.description;
     row.querySelectorAll("code")[0].textContent = item.item_code;
     const barcode = row.querySelector(".assign-current-barcode code");
-    const packs = item.outer_packs || [];
     const hasBarcode = outer ? packs.length > 0 : Boolean(item.barcode);
     barcode.textContent = outer
-      ? pending ? `${pending.barcode} · BOX:${pending.quantity}`
+      ? pending && !multipleOuterPacks ? `${pending.barcode} · BOX:${pending.quantity}`
         : packs.map((pack) => `${pack.barcode} · BOX:${pack.quantity}`).join("\n") || "No outer-pack barcode"
       : pending?.barcode || item.barcode || "No barcode";
     barcode.classList.toggle("outer-pack-list", outer);
     barcode.classList.toggle("missing-barcode", !hasBarcode && !pending);
     const warning = row.querySelector("small");
-    warning.textContent = pending ? "Ready to send" : outer ? "" : item.warning || "";
+    warning.textContent = multipleOuterPacks
+      ? "Multiple outer-pack barcodes. Manage them directly in MYOB."
+      : pending ? "Ready to send" : outer ? "" : item.warning || "";
     warning.hidden = !warning.textContent;
     const stock = row.querySelector(".entry-stock b");
     stock.textContent = stockCacheFresh && Number.isInteger(item.stock_on_hand)
@@ -1093,7 +1101,7 @@ function renderBarcodeEntryItems() {
       row.classList.add("selectable");
       row.tabIndex = 0;
       row.setAttribute("role", "button");
-      row.setAttribute("aria-label", `Enter a barcode for ${item.item_code}`);
+      row.setAttribute("aria-label", `${action.textContent} barcode for ${item.item_code}`);
       row.addEventListener("click", () => selectBarcodeEntryItem(item));
       row.addEventListener("keydown", (event) => {
         if (event.target !== row) return;
@@ -1305,7 +1313,7 @@ function wait(milliseconds) {
   return new Promise((resolve) => window.setTimeout(resolve, milliseconds));
 }
 
-async function waitForBarcodeEntryJob(jobId) {
+async function waitForBarcodeEntryJob(jobId, pollInterval = 400) {
   let pollingFailures = 0;
   while (true) {
     let job;
@@ -1329,7 +1337,7 @@ async function waitForBarcodeEntryJob(jobId) {
       error.detail = job.detail;
       throw error;
     }
-    await wait(400);
+    await wait(pollInterval);
   }
 }
 
@@ -1403,7 +1411,7 @@ async function sendEnteredBarcodeBatch(reassignments = []) {
       method: "POST",
       body: JSON.stringify(outer ? { entries } : { entries, reassignments }),
     });
-    const result = await waitForBarcodeEntryJob(started.job_id);
+    const result = await waitForBarcodeEntryJob(started.job_id, outer ? 2000 : undefined);
     if (outer) {
       const saved = new Map(result.entered.map((item) => [item.item_code, item.outer_packs]));
       for (const item of state.barcodeEntryItems) {
