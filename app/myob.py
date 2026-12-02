@@ -7,7 +7,9 @@ import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal, InvalidOperation
+from collections.abc import Iterator
 from typing import Callable
 
 import httpx
@@ -675,47 +677,84 @@ class MyobClient:
         return items
 
     def list_stock_items(self, active_only: bool = True) -> list[dict]:
-        page_size = 500
-        skip = 0
-        items: dict[str, dict] = {}
-        while True:
-            params = {
-                "$top": str(page_size),
-                "$skip": str(skip),
-                "$select": "InventoryID,Description,ItemStatus,CrossReferences",
-                "$expand": "CrossReferences",
-                "$orderby": "InventoryID",
-            }
-            if active_only:
-                params["$filter"] = "ItemStatus eq 'Active'"
-            response = self._authenticated_get(
-                f"{self.settings.myob_api_root}/StockItem",
-                params=params,
+        filters = "ItemStatus eq 'Active'" if active_only else ""
+        return [
+            item for page in self._stock_item_pages(
+                self.settings.myob_api_root,
+                "InventoryID,Description,ItemStatus,CrossReferences",
+                filters,
+                expand_cross_references=True,
             )
-            try:
-                response.raise_for_status()
-                payload = response.json()
-            except (httpx.HTTPError, ValueError) as exc:
-                raise MyobError("MYOB did not return a valid active stock-item list") from exc
-            if not isinstance(payload, list):
-                raise MyobError("MYOB did not return a valid active stock-item list")
-            previous_count = len(items)
-            for raw_item in payload:
-                item = stock_item_assignment_view(raw_item)
-                if item:
-                    items[item["item_code"].upper()] = item
-            logger.info(
-                "Loaded %s %s stock items from MYOB",
-                len(items),
-                "active" if active_only else "total",
-            )
-            if len(payload) < page_size or len(items) == previous_count:
-                break
-            skip += len(payload)
-        return list(items.values())
+            for row in page
+            if (item := stock_item_assignment_view(row)) is not None
+        ]
 
     def list_active_stock_items(self) -> list[dict]:
         return self.list_stock_items(active_only=True)
+
+    def list_changed_stock_item_codes(self, since: datetime) -> list[str]:
+        filters = f"LastModified ge datetimeoffset'{since.isoformat(timespec='seconds')}'"
+        codes = []
+        for page in self._stock_item_pages(
+            self.settings.myob_stock_change_api_root, "InventoryID,LastModified", filters,
+        ):
+            for row in page:
+                try:
+                    modified = datetime.fromisoformat(_value(row, "LastModified"))
+                    if modified < since:
+                        raise ValueError("LastModified is outside the requested window")
+                except (TypeError, ValueError) as exc:
+                    raise MyobError("MYOB returned an invalid LastModified for a stock-item change.") from exc
+                codes.append(str(_value(row, "InventoryID")).strip())
+        return codes
+
+    def _stock_item_pages(
+        self, api_root: str, fields: str, filters: str, *, expand_cross_references: bool = False,
+    ) -> Iterator[list[dict]]:
+        page_size = 500
+        seen: set[str] = set()
+        last_inventory_id = None
+        while True:
+            page_filters = [filters] if filters else []
+            if last_inventory_id is not None:
+                page_filters.append(f"InventoryID gt '{_odata_string(last_inventory_id)}'")
+            params: dict[str, str | int] = {
+                "$top": page_size,
+                "$select": fields,
+                "$orderby": "InventoryID",
+            }
+            if expand_cross_references:
+                params["$expand"] = "CrossReferences"
+            if page_filters:
+                params["$filter"] = " and ".join(page_filters)
+            try:
+                response = self._authenticated_get(
+                    f"{api_root}/StockItem",
+                    params=params,
+                )
+                response.raise_for_status()
+                payload = response.json()
+            except (httpx.HTTPError, ValueError) as exc:
+                detail = _response_error_detail(exc.response) if isinstance(exc, httpx.HTTPStatusError) else None
+                if detail:
+                    logger.warning("MYOB StockItem response error: %s", detail)
+                raise MyobError("MYOB stock items could not be loaded. Try refreshing again.") from exc
+            if not isinstance(payload, list):
+                raise MyobError("MYOB returned an invalid stock-item page.")
+            for raw_item in payload:
+                code = _value(raw_item, "InventoryID") if isinstance(raw_item, dict) else None
+                if not isinstance(code, str) or not code.strip():
+                    raise MyobError("A MYOB stock item is missing its item code.")
+                if expand_cross_references and not _value(raw_item, "ItemStatus"):
+                    raise MyobError("A MYOB stock item is missing its status.")
+                last_inventory_id = code.strip()
+                key = last_inventory_id.upper()
+                if key in seen:
+                    raise MyobError(f"MYOB stock-item pages repeated {last_inventory_id}.")
+                seen.add(key)
+            yield payload
+            if len(payload) < page_size:
+                return
 
     def get_main_qty_available(
         self,

@@ -1149,9 +1149,9 @@ async function loadBarcodeEntryItems(refresh = false) {
   state.busy = true;
   elements.barcodeEntryLoading.hidden = false;
   elements.barcodeEntryLoadingTitle.textContent = refresh
-    ? "Refreshing stock items from MYOB…"
+    ? "Checking for stock-item changes in MYOB…"
     : "Loading the stock-item catalogue…";
-  elements.barcodeEntryLoadingDetail.textContent = "MYOB returns the catalogue in pages. This can take a few minutes.";
+  elements.barcodeEntryLoadingDetail.textContent = "The first sync may take a few minutes.";
   elements.refreshBarcodeEntryItems.disabled = true;
   elements.refreshBarcodeEntryItems.textContent = refresh ? "Refreshing…" : "Loading…";
   updateBarcodeEntrySummary();
@@ -1600,12 +1600,12 @@ async function loadAssignmentItems(refresh = false) {
   state.busy = true;
   elements.assignLoading.hidden = false;
   elements.assignLoadingTitle.textContent = refresh
-    ? "Refreshing stock items from MYOB…"
+    ? "Checking for stock-item changes in MYOB…"
     : "Loading the stock-item catalogue…";
   elements.assignWorkspace.setAttribute("aria-busy", "true");
   elements.refreshAssignItems.disabled = true;
   elements.refreshAssignItems.textContent = refresh ? "Refreshing…" : "Loading…";
-  elements.assignMeta.textContent = refresh ? "Refreshing active stock items from MYOB…" : "Loading active stock items…";
+  elements.assignMeta.textContent = refresh ? "Checking for stock-item changes in MYOB…" : "Loading active stock items…";
   elements.reviewAssignments.disabled = true;
   try {
     const response = await api(`/api/barcode-admin/items${refresh ? "?refresh=true" : ""}`, { barcodeAdmin: true });

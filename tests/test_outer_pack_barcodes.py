@@ -1,6 +1,6 @@
 import json
 import time
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
@@ -82,6 +82,7 @@ def test_outer_pack_job_writes_global_and_confirms_after_timeout(
     monkeypatch.setattr(main, "update_stored_assignment_catalog", save_catalogue)
     with (
         httpx.Client(base_url="https://myob.test", transport=httpx.MockTransport(handler)) as transport,
+        patch.object(main, "_run_nightly_catalog_sync"),
         TestClient(main.app) as client,
     ):
         myob._client = transport

@@ -453,8 +453,7 @@ def test_active_stock_item_catalog_uses_paging_and_cross_references(tmp_path):
         requests.append(request)
         if request.url.path == "/entity/auth/login":
             return httpx.Response(204)
-        skip = int(request.url.params["$skip"])
-        if skip == 0:
+        if "InventoryID gt" not in request.url.params["$filter"]:
             return httpx.Response(
                 200,
                 json=[

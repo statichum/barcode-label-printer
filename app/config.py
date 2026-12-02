@@ -69,6 +69,7 @@ class Settings:
     large_printer_dots_per_mm: int
     data_dir: Path
     spool_dir: Path
+    myob_stock_change_api_root: str = "/entity/PRVSyncerAPI/20.200.001"
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -77,6 +78,9 @@ class Settings:
             app_port=_int("APP_PORT", 4050),
             myob_base_url=os.getenv("MYOB_BASE_URL", "https://prv.myobadvanced.com").rstrip("/"),
             myob_api_root=os.getenv("MYOB_API_ROOT", "/entity/CustomExt/22.200.001"),
+            myob_stock_change_api_root=os.getenv(
+                "MYOB_STOCK_CHANGE_API_ROOT", "/entity/PRVSyncerAPI/20.200.001"
+            ),
             myob_username=os.getenv("MYOB_USERNAME", ""),
             myob_password=os.getenv("MYOB_PASSWORD", ""),
             myob_company=os.getenv("MYOB_COMPANY", "PRV"),

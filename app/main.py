@@ -7,8 +7,12 @@ import secrets
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, replace
+from datetime import datetime, time as local_time, timedelta, timezone
 from pathlib import Path
 from typing import Callable
+from zoneinfo import ZoneInfo
 
 import httpx
 import psycopg
@@ -73,11 +77,34 @@ large_printing = PrintService(
     spool_extension="zpl",
 )
 
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    settings.data_dir.mkdir(parents=True, exist_ok=True)
+    settings.spool_dir.mkdir(parents=True, exist_ok=True)
+    missing = settings.validate_runtime()
+    if missing:
+        logger.warning("Missing runtime settings: %s", ", ".join(missing))
+
+    stopped = threading.Event()
+    if settings.myob_username and settings.myob_password:
+        threading.Thread(
+            target=_run_nightly_catalog_sync,
+            args=(stopped,),
+            name="nightly-catalog-sync",
+            daemon=True,
+        ).start()
+    try:
+        yield
+    finally:
+        stopped.set()
+
+
 app = FastAPI(
     title="PRV Barcode Printer",
-    version="1.19.2",
+    version="1.20.0",
     docs_url="/api/docs",
     redoc_url=None,
+    lifespan=lifespan,
 )
 
 static_dir = Path(__file__).parent / "static"
@@ -103,6 +130,23 @@ BARCODE_STOCK_CACHE_SECONDS = 24 * 60 * 60
 BARCODE_ENTRY_JOB_RETENTION_SECONDS = 60 * 60
 STOCK_REFRESH_JOB_RETENTION_SECONDS = 60 * 60
 BARCODE_VERIFICATION_BATCH_SIZE = 5
+CATALOG_CHANGE_OVERLAP = timedelta(minutes=5)
+CATALOG_NIGHTLY_TIME = local_time(3, 30)
+CATALOG_NIGHTLY_WINDOW = timedelta(minutes=75)
+
+
+@dataclass(frozen=True)
+class AssignmentCatalogue:
+    items: list[dict]
+    stored_at: float
+    checked_through: int | None = None
+    full_synced_at: int | None = None
+
+    def has_global_references(self) -> bool:
+        return all("global_references" in item for item in self.items)
+
+    def public_snapshot(self) -> tuple[list[dict], float]:
+        return self.items, self.stored_at
 
 
 def _bearer_token(authorization: str | None) -> str:
@@ -151,38 +195,68 @@ def _barcode_stock_path() -> Path:
     return settings.data_dir / "barcode-stock-on-hand.json"
 
 
-def _read_stored_assignment_catalog() -> tuple[list[dict], float] | None:
+def _read_stored_assignment_catalog() -> AssignmentCatalogue | None:
     path = _barcode_catalog_path()
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
         items = payload["items"]
         stored_at = float(payload["stored_at"])
-        if payload.get("version") != 2 or not isinstance(items, list):
+        if payload.get("version") not in {2, 3} or not isinstance(items, list):
             raise ValueError("unsupported catalogue format")
-        return items, stored_at
+        return AssignmentCatalogue(
+            [item for item in items if item.get("status") == "Active"],
+            stored_at,
+            payload.get("checked_through"),
+            payload.get("full_synced_at"),
+        )
     except FileNotFoundError:
         return None
-    except (KeyError, TypeError, ValueError, OSError, json.JSONDecodeError) as exc:
+    except (AttributeError, KeyError, TypeError, ValueError, OSError) as exc:
         logger.warning("Ignoring unreadable stored barcode catalogue: %s", exc)
         return None
 
 
-def _write_stored_assignment_catalog(items: list[dict], stored_at: float) -> None:
+def _write_stored_assignment_catalog(snapshot: AssignmentCatalogue) -> None:
     path = _barcode_catalog_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(".tmp")
     temporary.write_text(
-        json.dumps({"version": 2, "stored_at": stored_at, "items": items}),
+        json.dumps({
+            "version": 3,
+            "items": snapshot.items,
+            "stored_at": snapshot.stored_at,
+            "checked_through": snapshot.checked_through,
+            "full_synced_at": snapshot.full_synced_at,
+        }),
         encoding="utf-8",
     )
     temporary.replace(path)
 
 
-def _set_assignment_catalog(items: list[dict], stored_at: float) -> None:
+def _assignment_catalog_state() -> tuple[AssignmentCatalogue | None, int]:
     with barcode_admin_lock:
-        barcode_catalog_cache["items"] = items
-        barcode_catalog_cache["stored_at"] = stored_at
-        barcode_catalog_cache["generation"] += 1
+        items = barcode_catalog_cache["items"]
+        generation = barcode_catalog_cache["generation"]
+        if items is None:
+            return None, generation
+        return AssignmentCatalogue(
+            items,
+            barcode_catalog_cache["stored_at"],
+            barcode_catalog_cache.get("checked_through"),
+            barcode_catalog_cache.get("full_synced_at"),
+        ), generation
+
+
+def _set_assignment_catalog(snapshot: AssignmentCatalogue, *, synced: bool = False) -> None:
+    with barcode_admin_lock:
+        barcode_catalog_cache.update(
+            items=snapshot.items,
+            stored_at=snapshot.stored_at,
+            checked_through=snapshot.checked_through,
+            full_synced_at=snapshot.full_synced_at,
+        )
+        if synced:
+            barcode_catalog_cache["generation"] += 1
 
 
 def _stored_assignment_item(item: dict) -> dict:
@@ -349,68 +423,110 @@ def load_barcode_stock_on_hand(
 
 
 def load_assignment_catalog(
-    refresh: bool = False, *, require_global_references: bool = False
+    refresh: bool = False, *, require_global_references: bool = False,
+    full_sync_since: float | None = None,
 ) -> tuple[list[dict], float]:
-    with barcode_admin_lock:
-        starting_generation = barcode_catalog_cache["generation"]
+    snapshot, starting_generation = _assignment_catalog_state()
+    if (
+        snapshot is not None and not refresh and full_sync_since is None
+        and (not require_global_references or snapshot.has_global_references())
+    ):
+        return snapshot.public_snapshot()
 
-    # Only one request may walk the large MYOB catalogue at a time. Requests
-    # that arrived while that walk was running reuse its result.
     with barcode_catalog_refresh_lock:
-        with barcode_admin_lock:
-            cached_items = barcode_catalog_cache["items"]
-            stored_at = barcode_catalog_cache["stored_at"]
-            refreshed_while_waiting = (
-                barcode_catalog_cache["generation"] != starting_generation
+        snapshot, generation = _assignment_catalog_state()
+        if snapshot is None:
+            snapshot = _read_stored_assignment_catalog()
+            if snapshot is not None:
+                _set_assignment_catalog(snapshot)
+
+        if snapshot is not None and (not require_global_references or snapshot.has_global_references()):
+            if full_sync_since is not None:
+                if snapshot.full_synced_at is not None and snapshot.full_synced_at >= full_sync_since:
+                    return snapshot.public_snapshot()
+            elif not refresh or generation != starting_generation:
+                return snapshot.public_snapshot()
+
+        # Use the start time so edits made while pages are loading are still
+        # eligible for the next incremental sync.
+        started_at = int(time.time())
+        if (
+            full_sync_since is None
+            and snapshot is not None
+            and snapshot.checked_through is not None
+            and snapshot.checked_through <= started_at
+            and snapshot.has_global_references()
+        ):
+            since = datetime.fromtimestamp(snapshot.checked_through, timezone.utc) - CATALOG_CHANGE_OVERLAP
+            changed_codes = myob.list_changed_stock_item_codes(since)
+            changes = myob.get_assignment_stock_items(changed_codes) if changed_codes else {}
+            by_code = {item["item_code"].upper(): item for item in snapshot.items}
+            for code in changed_codes:
+                key = code.upper()
+                item = changes.get(key)
+                if item is not None and not item.get("status"):
+                    raise MyobError(f"MYOB did not return a stock-item status for {code}.")
+                if item is not None and item["status"] == "Active":
+                    by_code[key] = _stored_assignment_item(item)
+                else:
+                    by_code.pop(key, None)
+            updated = AssignmentCatalogue(
+                list(by_code.values()), time.time(), started_at, snapshot.full_synced_at,
             )
-            if (
-                cached_items is not None
-                and (not refresh or refreshed_while_waiting)
-                and (not require_global_references or all("global_references" in item for item in cached_items))
-            ):
-                return cached_items, stored_at
-
-        if not refresh:
-            stored = _read_stored_assignment_catalog()
-            if stored is not None:
-                items, stored_at = stored
-                active_items = [item for item in items if item.get("status") == "Active"]
-                if not require_global_references or all("global_references" in item for item in active_items):
-                    if len(active_items) != len(items):
-                        _write_stored_assignment_catalog(active_items, stored_at)
-                    _set_assignment_catalog(active_items, stored_at)
-                    logger.info("Loaded %s stock items from the stored catalogue", len(active_items))
-                    return active_items, stored_at
-
-        items = [
-            _stored_assignment_item(item)
-            for item in myob.list_active_stock_items()
-        ]
-        stored_at = time.time()
-        _write_stored_assignment_catalog(items, stored_at)
-        _set_assignment_catalog(items, stored_at)
-        logger.info("Stored %s refreshed stock items", len(items))
-        return items, stored_at
+            sync_detail = f"incremental sync since {since.isoformat()} ({len(changed_codes)} changes)"
+        else:
+            items = [
+                _stored_assignment_item(item)
+                for item in myob.list_active_stock_items()
+                if item["status"] == "Active"
+            ]
+            updated = AssignmentCatalogue(items, time.time(), started_at, started_at)
+            sync_detail = "full sync"
+        _write_stored_assignment_catalog(updated)
+        _set_assignment_catalog(updated, synced=True)
+        logger.info("Stored %s active stock items after %s", len(updated.items), sync_detail)
+        return updated.public_snapshot()
 
 
 def update_stored_assignment_catalog(verified_items: dict[str, dict]) -> None:
     with barcode_catalog_refresh_lock:
-        with barcode_admin_lock:
-            items = barcode_catalog_cache["items"]
-            stored_at = barcode_catalog_cache["stored_at"]
-        if items is None:
-            stored = _read_stored_assignment_catalog()
-            if stored is None:
-                return
-            items, stored_at = stored
+        snapshot, _ = _assignment_catalog_state()
+        if snapshot is None:
+            snapshot = _read_stored_assignment_catalog()
+        if snapshot is None:
+            return
         updated_items = []
-        for item in items:
+        for item in snapshot.items:
             verified = verified_items.get(item["item_code"].upper())
-            updated_items.append(
-                _stored_assignment_item(verified) if verified else item
-            )
-        _write_stored_assignment_catalog(updated_items, stored_at)
-        _set_assignment_catalog(updated_items, stored_at)
+            if verified is None:
+                updated_items.append(item)
+            elif verified.get("status") == "Active":
+                updated_items.append(_stored_assignment_item(verified))
+        updated = replace(snapshot, items=updated_items)
+        _write_stored_assignment_catalog(updated)
+        _set_assignment_catalog(updated)
+
+
+def _run_nightly_catalog_sync(stopped: threading.Event) -> None:
+    nz = ZoneInfo("Pacific/Auckland")
+    while not stopped.is_set():
+        now = datetime.now(nz)
+        slot = datetime.combine(now.date(), CATALOG_NIGHTLY_TIME, tzinfo=nz)
+        if slot <= now < slot + CATALOG_NIGHTLY_WINDOW:
+            try:
+                load_assignment_catalog(full_sync_since=slot.timestamp())
+            except Exception:
+                logger.exception("Nightly MYOB catalogue sync failed; keeping the previous snapshot")
+                stopped.wait(300)
+                continue
+            slot += timedelta(days=1)
+        elif now >= slot:
+            slot += timedelta(days=1)
+        while not stopped.is_set():
+            delay = slot.timestamp() - time.time()
+            if delay <= 0:
+                break
+            stopped.wait(min(delay, 60))
 
 
 def load_catalog_items(item_codes: list[str]):
@@ -418,15 +534,6 @@ def load_catalog_items(item_codes: list[str]):
     database_items = catalog.get_items(codes)
     myob_items = myob.get_stock_items(codes)
     return merge_catalog_items(codes, database_items, myob_items)
-
-
-@app.on_event("startup")
-def startup() -> None:
-    settings.data_dir.mkdir(parents=True, exist_ok=True)
-    settings.spool_dir.mkdir(parents=True, exist_ok=True)
-    missing = settings.validate_runtime()
-    if missing:
-        logger.warning("Missing runtime settings: %s", ", ".join(missing))
 
 
 @app.get("/", include_in_schema=False)
@@ -479,7 +586,7 @@ def barcode_admin_items(
     require_barcode_admin(authorization)
     try:
         items, stored_at = load_assignment_catalog(refresh=refresh)
-    except MyobError as exc:
+    except (MyobError, httpx.RequestError) as exc:
         logger.warning("MYOB barcode catalog lookup failed: %s", exc)
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     return {"items": _public_assignment_catalog(items), "stored_at": stored_at}
@@ -580,7 +687,7 @@ def _last_known_stock_item_count() -> int:
     stored = _read_stored_assignment_catalog()
     if stored is None:
         return 0
-    return sum(item.get("status") == "Active" for item in stored[0])
+    return len(stored.items)
 
 
 def _set_stock_refresh_job(job_id: str, **changes) -> None:

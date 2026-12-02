@@ -1,8 +1,8 @@
-const CACHE = "prv-label-station-v43";
+const CACHE = "prv-label-station-v44";
 const SHELL = [
   "/",
-  "/static/styles.css?v=43",
-  "/static/app.js?v=43",
+  "/static/styles.css?v=44",
+  "/static/app.js?v=44",
   "/static/manifest.webmanifest",
   "/static/icon-192.png",
   "/static/icon-512.png",
