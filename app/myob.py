@@ -16,6 +16,7 @@ import httpx
 
 from .config import Settings
 from .database import CatalogItem
+from .myob_oauth import MyobOAuthError, MyobOAuthStore
 
 
 logger = logging.getLogger("barcode-printer.myob")
@@ -594,16 +595,22 @@ class MyobClient:
     settings: Settings
 
     def __post_init__(self):
+        if self.settings.myob_auth_mode not in {"legacy", "oauth"}:
+            raise MyobError("MYOB_AUTH_MODE must be legacy or oauth.")
+        self.oauth = MyobOAuthStore(self.settings) if self.settings.myob_auth_mode == "oauth" else None
         self._client = httpx.Client(
             base_url=self.settings.myob_base_url,
-            verify=self.settings.myob_verify_ssl,
+            verify=True if self.oauth else self.settings.myob_verify_ssl,
             timeout=self.settings.myob_timeout_seconds,
             follow_redirects=False,
         )
         self._authenticated = False
         self._lock = threading.Lock()
+        self._oauth_session_lock = threading.Lock()
 
     def _login(self) -> None:
+        if self.oauth is not None:
+            raise MyobError("MYOB cookie login is disabled in OAuth mode.")
         if not self.settings.myob_username or not self.settings.myob_password:
             raise MyobError("MYOB credentials are not configured")
         response = self._client.post(
@@ -919,6 +926,10 @@ class MyobClient:
             ) from exc
 
     def _authenticated_request(self, method: str, path: str, **kwargs):
+        if self.oauth is not None:
+            with self._oauth_response(method, path, **kwargs) as response:
+                response.read()
+                return response
         # httpx.Client is thread-safe. Only authentication state needs to be
         # serialised; holding this lock while making every request would turn
         # the bounded barcode worker pool back into sequential requests.
@@ -935,6 +946,10 @@ class MyobClient:
 
     @contextmanager
     def _authenticated_stream(self, method: str, path: str, **kwargs):
+        if self.oauth is not None:
+            with self._oauth_response(method, path, **kwargs) as response:
+                yield response
+            return
         with self._lock:
             if not self._authenticated:
                 self._login()
@@ -947,6 +962,38 @@ class MyobClient:
             self._login()
         with self._client.stream(method, path, **kwargs) as response:
             yield response
+
+    @contextmanager
+    def _oauth_response(self, method: str, path: str, **kwargs):
+        oauth = self.oauth
+        assert oauth is not None
+        request = self._client.build_request(method, path, **kwargs)
+        if request.url.path.rstrip("/").endswith(("/entity/auth/login", "/entity/auth/logout")):
+            raise MyobError("MYOB cookie login and logout are disabled in OAuth mode.")
+        request.headers.pop("cookie", None)
+
+        # Standard MYOB OAuth uses a single token-managed session. Keep
+        # parallel app jobs from sending overlapping requests on that session.
+        with self._oauth_session_lock:
+            response = None
+            try:
+                oauth.assert_origin(request.url)
+                token = oauth.access_token(self._client)
+                request.headers["Authorization"] = f"Bearer {token}"
+                response = self._client.send(request, stream=True, follow_redirects=False)
+                if response.status_code == 401:
+                    if method.upper() in {"GET", "HEAD"}:
+                        response.close()
+                        request.headers["Authorization"] = f"Bearer {oauth.access_token(self._client, rejected=token)}"
+                        response = self._client.send(request, stream=True, follow_redirects=False)
+                    else:
+                        oauth.access_token(self._client, rejected=token)
+                yield response
+            except MyobOAuthError as exc:
+                raise MyobError(str(exc)) from exc
+            finally:
+                if response is not None:
+                    response.close()
 
     def _authenticated_get(self, path: str, params: dict[str, str]):
         return self._authenticated_request("GET", path, params=params)

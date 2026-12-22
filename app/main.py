@@ -86,7 +86,7 @@ async def lifespan(app: FastAPI):
         logger.warning("Missing runtime settings: %s", ", ".join(missing))
 
     stopped = threading.Event()
-    if settings.myob_username and settings.myob_password:
+    if not settings.myob_auth_issues():
         threading.Thread(
             target=_run_nightly_catalog_sync,
             args=(stopped,),
@@ -101,7 +101,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="PRV Barcode Printer",
-    version="1.20.0",
+    version="1.21.0",
     docs_url="/api/docs",
     redoc_url=None,
     lifespan=lifespan,
@@ -560,6 +560,7 @@ def health():
     return {
         "status": "ok",
         "service": "PRV Barcode Printer",
+        "myob_auth_mode": settings.myob_auth_mode,
         "print_enabled": settings.print_enabled,
         "large_print_enabled": settings.large_print_enabled,
         "barcode_assignment_enabled": settings.barcode_assignment_enabled,

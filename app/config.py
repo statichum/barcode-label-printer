@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 
@@ -24,7 +24,7 @@ class Settings:
     myob_base_url: str
     myob_api_root: str
     myob_username: str
-    myob_password: str
+    myob_password: str = field(repr=False)
     myob_company: str
     myob_verify_ssl: bool
     myob_timeout_seconds: int
@@ -70,9 +70,15 @@ class Settings:
     data_dir: Path
     spool_dir: Path
     myob_stock_change_api_root: str = "/entity/PRVSyncerAPI/20.200.001"
+    myob_auth_mode: str = "legacy"
+    myob_oauth_client_id: str = ""
+    myob_oauth_client_secret: str = field(default="", repr=False)
+    myob_oauth_token_db: Path | None = None
+    myob_oauth_scope: str = "api offline_access"
 
     @classmethod
     def from_env(cls) -> "Settings":
+        token_db = os.getenv("MYOB_OAUTH_TOKEN_DB")
         return cls(
             app_host=os.getenv("APP_HOST", "0.0.0.0"),
             app_port=_int("APP_PORT", 4050),
@@ -84,6 +90,11 @@ class Settings:
             myob_username=os.getenv("MYOB_USERNAME", ""),
             myob_password=os.getenv("MYOB_PASSWORD", ""),
             myob_company=os.getenv("MYOB_COMPANY", "PRV"),
+            myob_auth_mode=os.getenv("MYOB_AUTH_MODE", "legacy").strip().lower(),
+            myob_oauth_client_id=os.getenv("MYOB_OAUTH_CLIENT_ID", "").strip(),
+            myob_oauth_client_secret=os.getenv("MYOB_OAUTH_CLIENT_SECRET", ""),
+            myob_oauth_token_db=Path(token_db) if token_db else None,
+            myob_oauth_scope=os.getenv("MYOB_OAUTH_SCOPE", "api offline_access"),
             myob_verify_ssl=_bool("MYOB_VERIFY_SSL", True),
             myob_timeout_seconds=_int("MYOB_TIMEOUT_SECONDS", 45),
             myob_barcode_write_concurrency=_int(
@@ -156,11 +167,21 @@ class Settings:
             printer_dots_per_mm=self.large_printer_dots_per_mm,
         )
 
+    def myob_auth_issues(self) -> list[str]:
+        if self.myob_auth_mode == "legacy":
+            required = (("MYOB_USERNAME", self.myob_username), ("MYOB_PASSWORD", self.myob_password))
+        elif self.myob_auth_mode == "oauth":
+            required = (
+                ("MYOB_OAUTH_CLIENT_ID", self.myob_oauth_client_id),
+                ("MYOB_OAUTH_CLIENT_SECRET", self.myob_oauth_client_secret),
+            )
+        else:
+            return ["MYOB_AUTH_MODE (use legacy or oauth)"]
+        return [name for name, value in required if not value]
+
     def validate_runtime(self) -> list[str]:
-        missing = []
+        missing = self.myob_auth_issues()
         for name, value in (
-            ("MYOB_USERNAME", self.myob_username),
-            ("MYOB_PASSWORD", self.myob_password),
             ("DATABASE_PASSWORD", self.database_password),
             ("PRINTER_MAC", self.printer_mac),
             ("BARCODE_ADMIN_PIN", self.barcode_admin_pin),

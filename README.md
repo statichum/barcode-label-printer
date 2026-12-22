@@ -144,6 +144,47 @@ MYOB_VERIFY_SSL=false
 
 Re-enable verification when the endpoint presents a certificate trusted by the container.
 
+## Switch Label Station to MYOB OAuth
+
+In MYOB, register a separate Connected Application for Label Station. Use the
+same [Resource Owner Password Credentials flow](https://beacon.acumatica.com/r/Integration-Development-Guide/Authorizing-Client-Applications-to-Work-with-Acumatica-ERP/Implementing-the-Resource-Owner-Password-Credentials-Flow/Resource-Owner-Password-Credentials-Flow-Obtaining-of-an-Access-Token)
+as PickPack, with sliding refresh-token expiration. Use the Connected
+Application's full client ID including the tenant suffix and its own secret.
+
+Add these values to the server's private `.env` and keep the existing
+`MYOB_USERNAME`, `MYOB_PASSWORD`, `MYOB_COMPANY` and endpoint settings for setup:
+
+```dotenv
+MYOB_AUTH_MODE=legacy
+MYOB_OAUTH_CLIENT_ID=your-label-station-client-id@PRV
+MYOB_OAUTH_CLIENT_SECRET='your-label-station-client-secret'
+MYOB_OAUTH_SCOPE="api offline_access"
+```
+
+From `/docker/barcode-label-printer`, pull the OAuth-capable image and use its
+CLI with the normal Compose data volume:
+
+```sh
+docker compose pull &&
+docker compose run --rm --no-deps barcode-label-printer python -m app.myob_oauth_cli connect &&
+docker compose run --rm --no-deps barcode-label-printer python -m app.myob_oauth_cli probe &&
+docker compose run --rm --no-deps barcode-label-printer python -m app.myob_oauth_cli refresh &&
+docker compose run --rm --no-deps barcode-label-printer python -m app.myob_oauth_cli probe
+```
+
+If a grant already exists, start with `status` or `probe`. After the probes
+pass, set `MYOB_AUTH_MODE=oauth` and run `docker compose up -d --force-recreate`.
+`/api/health` reports `myob_auth_mode`; the CLI probe checks the live connection.
+The runtime uses the persisted refresh grant. The API username and password
+are needed for initial connection and if you choose to roll back to legacy.
+
+The default token database is `/app/data/myob-oauth/connection.db`. Keep the
+data volume and backups private. To reconnect after revocation, configure a new
+`MYOB_OAUTH_TOKEN_DB` path under `/app/data` and repeat the setup. OAuth always
+verifies the TLS certificate. It authenticates requests with bearer tokens
+and runs one MYOB request at a time for the standard grant. On OAuth 401s the
+client can retry a GET once after refreshing. It does not replay writes.
+
 ## Barcode assignment safeguards
 
 The generated value follows PRV's spreadsheet rule: `04`, a zero-padded ten-digit sequence, and the EAN-13 check digit. The first assignment preview after this upgrade performs a one-time scan of **all** MYOB stock items, including inactive items, to seed the highest existing PRV sequence. This can take several minutes. Later previews do not repeat that full scan.
